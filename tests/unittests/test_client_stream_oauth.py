@@ -20,6 +20,7 @@ def _load_module(name: str, path: Path):
 
 # Minimal package namespace so client.py imports do not load tap __init__ / discover.
 sys.modules.setdefault("tap_workday_raas", types.ModuleType("tap_workday_raas"))
+sys.modules["tap_workday_raas"].__path__ = [str(_ROOT / "tap_workday_raas")]
 _load_module("tap_workday_raas.symon_exception", _ROOT / "tap_workday_raas" / "symon_exception.py")
 _oauth_mod = _load_module("tap_workday_raas.oauth_middleware", _ROOT / "tap_workday_raas" / "oauth_middleware.py")
 _client_mod = _load_module("tap_workday_raas.client", _ROOT / "tap_workday_raas" / "client.py")

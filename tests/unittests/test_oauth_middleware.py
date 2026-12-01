@@ -1,5 +1,6 @@
 import importlib.util
 import sys
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -8,6 +9,8 @@ import requests
 
 # Load oauth_middleware without importing tap_workday_raas.__init__ (avoids ijson/yajl).
 _OAUTH_PATH = Path(__file__).resolve().parents[2] / "tap_workday_raas" / "oauth_middleware.py"
+_package = sys.modules.setdefault("tap_workday_raas", types.ModuleType("tap_workday_raas"))
+_package.__path__ = [str(_OAUTH_PATH.parent)]
 _spec = importlib.util.spec_from_file_location("tap_workday_raas.oauth_middleware", _OAUTH_PATH)
 _oauth_mod = importlib.util.module_from_spec(_spec)
 sys.modules["tap_workday_raas.oauth_middleware"] = _oauth_mod

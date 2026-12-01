@@ -46,6 +46,7 @@ poetry run tap-workday-raas <options>
    - `username` - The username of the workday account with access to the reports to extract
    - `password` - The password of the workday account with access to the reports to extract
    - `reports` -  An array containing a list of objects containing the `report_name` and `report_url`. `report_name` is the name of the stream for the report, and the `report_url` is the URL to the Workday XML REST link for the report you wish to extract.
+   - `base_url` - Optional HTTPS API root, for example `https://workday.example.com/proxy`. The tap keeps this path prefix, the report path, and report query parameters. Without it, report URLs stay unchanged. OAuth `instance_url` takes priority over `service_url`, then `base_url`, on token exchange and refresh. The separate `token_url` does not change.
 
    ```json
    {

@@ -11,6 +11,7 @@ import time
 from typing import Any, Dict, Optional, Tuple
 
 import requests
+from tap_workday_raas.endpoints import WorkdaySession, validate_base_url
 
 
 class WorkdayOAuthError(Exception):
@@ -268,6 +269,7 @@ class WorkdayOAuthTokenProvider:
         self._access_token: Optional[str] = None
         self._expires_at: float = 0.0
         self._session_ref: Optional[requests.Session] = None
+        self.base_url: Optional[str] = None
         self._access_token_refresh_leeway_seconds = int(access_token_refresh_leeway_seconds)
         self._access_token_min_cache_seconds = int(access_token_min_cache_seconds)
 
@@ -292,6 +294,8 @@ class WorkdayOAuthTokenProvider:
 
     def apply_to_session(self, session: requests.Session) -> None:
         self._session_ref = session
+        if isinstance(session, WorkdaySession):
+            session.oauth_provider = self
         session.headers["Authorization"] = "Bearer " + self.get_access_token()
 
     def get_access_token(self) -> str:
@@ -400,6 +404,10 @@ class WorkdayOAuthTokenProvider:
         access = body.get("access_token")
         if not access:
             raise WorkdayOAuthError(f"Token response missing access_token: {body}")
+        try:
+            self.base_url = validate_base_url(body.get("instance_url") or body.get("service_url"))
+        except ValueError as e:
+            raise WorkdayOAuthError(str(e)) from e
         self._access_token = access
         if winning_client_id is not None:
             self._token_client_id_for_auth = winning_client_id
