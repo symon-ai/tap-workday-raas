@@ -1,5 +1,6 @@
 import ipaddress
 import socket
+from urllib.parse import urlsplit
 
 from requests.adapters import HTTPAdapter
 from requests.exceptions import InvalidSchema
@@ -63,8 +64,8 @@ class _PublicHTTPSConnectionPool(HTTPSConnectionPool):
 
 
 class PublicHTTPSAdapter(HTTPAdapter):
-    def __init__(self, session):
-        self._session = session
+    def __init__(self, is_active=None):
+        self._is_active = is_active or (lambda: True)
         self._legacy_adapter = HTTPAdapter()
         super().__init__()
 
@@ -87,8 +88,12 @@ class PublicHTTPSAdapter(HTTPAdapter):
         return manager
 
     def send(self, request, **kwargs):
-        if not self._session.base_url:
+        if not self._is_active():
             return self._legacy_adapter.send(request, **kwargs)
+        parsed = urlsplit(request.url)
+        if (parsed.scheme != "https" or not parsed.hostname
+                or parsed.username or parsed.password):
+            raise ValueError("Workday requests require a public HTTPS URL without credentials")
         return super().send(request, **kwargs)
 
     def close(self):

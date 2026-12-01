@@ -12,6 +12,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import requests
 from tap_workday_raas.endpoints import WorkdaySession, validate_base_url
+from tap_workday_raas.public_network import PublicHTTPSAdapter
 
 
 class WorkdayOAuthError(Exception):
@@ -265,6 +266,9 @@ class WorkdayOAuthTokenProvider:
         self._client_id_format = (client_id_format or "auto").strip().lower()
         self._token_client_id_for_auth: Optional[str] = None
         self._http = session or requests.Session()
+        token_adapter = PublicHTTPSAdapter()
+        self._http.mount("https://", token_adapter)
+        self._http.mount("http://", token_adapter)
         self._lock = threading.Lock()
         self._access_token: Optional[str] = None
         self._expires_at: float = 0.0
@@ -323,13 +327,19 @@ class WorkdayOAuthTokenProvider:
             post_data["client_secret"] = self._client_secret
         else:
             headers["Authorization"] = _basic_auth_header(client_id_for_auth, self._client_secret)
-        return self._http.post(
+        response = self._http.post(
             self._token_url,
             data=post_data,
             headers=headers,
             verify=self._verify,
             timeout=120,
+            allow_redirects=False,
         )
+        if 300 <= response.status_code < 400:
+            raise WorkdayOAuthError(
+                "Token endpoint redirects are not allowed", status_code=response.status_code
+            )
+        return response
 
     def _token_request_body(self) -> Dict[str, str]:
         data: Dict[str, str] = {"grant_type": self._grant_type}

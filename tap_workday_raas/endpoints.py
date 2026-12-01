@@ -40,7 +40,7 @@ class WorkdaySession(requests.Session):
         super().__init__()
         self.configured_base_url = validate_base_url(base_url)
         self.oauth_provider = None
-        self.mount("https://", PublicHTTPSAdapter(self))
+        self.mount("https://", PublicHTTPSAdapter(lambda: bool(self.base_url)))
 
     @property
     def base_url(self):

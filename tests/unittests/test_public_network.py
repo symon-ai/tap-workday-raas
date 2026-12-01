@@ -12,7 +12,7 @@ from urllib3 import PoolManager
 from urllib3.connectionpool import HTTPSConnectionPool
 
 from tap_workday_raas.endpoints import WorkdaySession
-from tap_workday_raas.oauth_middleware import WorkdayOAuthTokenProvider
+from tap_workday_raas.oauth_middleware import WorkdayOAuthError, WorkdayOAuthTokenProvider
 
 
 PUBLIC = "93.184.216.34"
@@ -64,7 +64,7 @@ def wire(monkeypatch):
 
     def tls(**kwargs):
         state.tls.append(kwargs)
-        return kwargs["sock"], True
+        return urllib3.connection._WrappedAndVerifiedSocket(kwargs["sock"], True)
 
     monkeypatch.setattr(socket, "getaddrinfo", lookup)
     monkeypatch.setattr(socket, "socket", Socket)
@@ -207,3 +207,100 @@ def test_legacy_no_override_keeps_existing_network_behavior(wire):
         assert http.get(LEGACY).status_code == 200
     assert wire.connects == [("10.0.0.3", 443)]
     assert b"GET /ccx/service/tenant/Human_Resources/v37.2?wsdl " in b"".join(wire.sent)
+
+
+@pytest.fixture
+def token_provider():
+    provider = WorkdayOAuthTokenProvider.from_config({
+        "client_id": "client", "client_secret": "form-secret",
+        "token_url": "https://identity.example/oauth/custom/token?tenant=demo",
+        "refresh_token": "refresh-secret", "oauth_grant_type": "refresh_token",
+        "oauth_token_client_auth": "post_body",
+    })
+    provider._http.trust_env = False
+    try:
+        yield provider
+    finally:
+        provider._http.close()
+
+
+def token_response(access="opaque-token"):
+    return response(headers="Content-Type: application/json\r\n",
+                    body=json.dumps({"access_token": access, "expires_in": 3600}).encode())
+
+
+def token_request(provider, wire, refresh):
+    if refresh:
+        wire.responses = [token_response()]
+        assert provider.get_access_token() == "opaque-token"
+        wire.dns.clear()
+        wire.connects.clear()
+        wire.sent.clear()
+        wire.tls.clear()
+    return provider.force_refresh if refresh else provider.get_access_token
+
+
+def test_independent_public_token_transport_acquires_and_refreshes(wire, token_provider):
+    wire.responses = [token_response(), token_response("new-opaque-token")]
+    assert token_provider.get_access_token() == "opaque-token"
+    assert token_provider.force_refresh() == "new-opaque-token"
+    assert wire.connects == [(PUBLIC, 443), (PUBLIC, 443)]
+    assert wire.dns == ["identity.example", "identity.example"]
+    assert [call["server_hostname"] for call in wire.tls] == ["identity.example"] * 2
+    assert all(call["cert_reqs"] in (ssl.CERT_REQUIRED, "CERT_REQUIRED") for call in wire.tls)
+    sent = b"".join(wire.sent)
+    assert sent.count(b"POST /oauth/custom/token?tenant=demo ") == 2
+    assert sent.count(b"refresh_token=refresh-secret") == 2
+    assert sent.count(b"client_secret=form-secret") == 2
+    assert token_provider.base_url is None
+
+
+@pytest.mark.parametrize("refresh", [False, True])
+@pytest.mark.parametrize("addresses", [
+    ["127.0.0.1"], ["10.0.0.1"], ["169.254.169.254"], ["100.64.0.1"],
+    ["0.0.0.0"], ["::"], ["::1"], ["::ffff:10.0.0.1"], ["224.0.0.1"],
+    [PUBLIC, "10.0.0.1"],
+])
+def test_token_dns_is_checked_on_acquisition_and_refresh(wire, token_provider, addresses, refresh):
+    request_token = token_request(token_provider, wire, refresh)
+    wire.addresses["identity.example"] = addresses
+    with pytest.raises(ValueError, match="public addresses"):
+        request_token()
+    assert wire.dns == ["identity.example"]
+    assert wire.connects == []
+    assert wire.sent == []
+    assert wire.tls == []
+
+
+@pytest.mark.parametrize("refresh", [False, True])
+@pytest.mark.parametrize("status", [307, 308])
+@pytest.mark.parametrize("target", [
+    "http://public.example/steal", "http://10.0.0.1/steal",
+    "https://internal.example/steal", "https://public.example/steal",
+])
+def test_token_redirect_never_forwards_form_credentials(wire, token_provider, refresh, status, target):
+    request_token = token_request(token_provider, wire, refresh)
+    wire.addresses["internal.example"] = ["10.0.0.1"]
+    wire.responses = [response(f"{status} Redirect", f"Location: {target}\r\n",
+                               json.dumps({"access_token": "must-not-be-accepted"}).encode())]
+    with pytest.raises(WorkdayOAuthError, match="redirects are not allowed"):
+        request_token()
+    assert wire.dns == ["identity.example"]
+    assert wire.connects == [(PUBLIC, 443)]
+    assert len(wire.tls) == 1
+    sent = b"".join(wire.sent)
+    assert sent.count(b"POST /oauth/custom/token?tenant=demo ") == 1
+    assert sent.count(b"client_secret=form-secret") == 1
+    assert sent.count(b"refresh_token=refresh-secret") == 1
+    assert b"/steal" not in sent
+
+
+@pytest.mark.parametrize("refresh", [False, True])
+def test_token_http_url_is_rejected_even_without_api_override(wire, token_provider, refresh):
+    request_token = token_request(token_provider, wire, refresh)
+    token_provider._token_url = "http://identity.example/oauth/token"
+    with pytest.raises(ValueError, match="HTTPS"):
+        request_token()
+    assert wire.dns == []
+    assert wire.connects == []
+    assert wire.sent == []
