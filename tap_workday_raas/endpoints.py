@@ -2,6 +2,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
+from tap_workday_raas.public_network import PublicHTTPSAdapter
+
 
 def validate_base_url(base_url):
     if not base_url:
@@ -38,6 +40,7 @@ class WorkdaySession(requests.Session):
         super().__init__()
         self.configured_base_url = validate_base_url(base_url)
         self.oauth_provider = None
+        self.mount("https://", PublicHTTPSAdapter(self))
 
     @property
     def base_url(self):
@@ -50,4 +53,9 @@ class WorkdaySession(requests.Session):
     def request(self, method, url, **kwargs):
         self.refresh_auth()
         return super().request(method, resolve_api_url(url, self.base_url), **kwargs)
+
+    def send(self, request, **kwargs):
+        if self.base_url and urlsplit(request.url).scheme != "https":
+            raise ValueError("Workday API overrides require HTTPS, including redirects")
+        return super().send(request, **kwargs)
 
