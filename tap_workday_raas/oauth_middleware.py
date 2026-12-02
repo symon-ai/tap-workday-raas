@@ -12,7 +12,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import requests
 
-from tap_workday_raas.url_routing import WorkdayApiSession, validate_base_url
+from tap_workday_raas.url_routing import PublicHttpsSession, WorkdayApiSession, validate_base_url
 
 
 class WorkdayOAuthError(Exception):
@@ -265,7 +265,7 @@ class WorkdayOAuthTokenProvider:
         self._token_client_auth = token_client_auth.strip().lower()
         self._client_id_format = (client_id_format or "auto").strip().lower()
         self._token_client_id_for_auth: Optional[str] = None
-        self._http = session or requests.Session()
+        self._http = session or PublicHttpsSession()
         self._lock = threading.Lock()
         self._access_token: Optional[str] = None
         self._expires_at: float = 0.0
@@ -290,6 +290,7 @@ class WorkdayOAuthTokenProvider:
             access_token_refresh_leeway_seconds=oauth["leeway"],
             access_token_min_cache_seconds=oauth["min_cache"],
         )
+        provider._api_base_url = validate_base_url(config.get("instance_url"))
         _seed_access_token_from_config(provider, config, oauth["leeway"], oauth["min_cache"])
         return provider
 

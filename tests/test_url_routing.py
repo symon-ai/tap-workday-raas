@@ -161,3 +161,164 @@ def test_exchange_without_metadata_preserves_legacy_report_destination():
         provider.force_refresh()
         consume(session, provider)
     assert [r.url for r, _ in adapter.requests] == ["https://legacy.example/ccx/service/tenant/Payroll/v38.0?xsds"] * 2
+
+
+@pytest.fixture(autouse=True)
+def public_dns():
+    # Only the resolver is mocked; Requests preparation, redirects and consumers run normally.
+    with mock.patch("tap_workday_raas.url_routing.socket.getaddrinfo", return_value=[
+        (2, 1, 6, "", ("8.8.8.8", 443))
+    ]) as resolver:
+        yield resolver
+
+
+def consume_report(session, provider, path):
+    with mock.patch.dict(stream_report.__globals__, {"_session_for_config": lambda _: (session, provider)}):
+        assert list(stream_report("https://legacy.example" + path, {})) == []
+
+
+@pytest.mark.parametrize("metadata,expected", [
+    ({"instance_url": "https://new.example/second"}, "https://new.example/second"),
+    ({}, "https://configured.example/original"),
+])
+def test_cached_token_route_is_separate_from_configured_fallback(metadata, expected):
+    with mock.patch.object(WorkdayOAuthTokenProvider, "_post_token", return_value=token_response(**metadata)) as exchange:
+        session, provider = session_for(oauth_config(
+            base_url="https://configured.example/original",
+            instance_url="https://cached.example/first", access_token="cached"
+        ))
+        adapter = RecordingAdapter()
+        session.mount("https://", adapter)
+        consume_report(session, provider, "/first/ccx/service/tenant/Payroll/v38.0?arg=1")
+        exchange.assert_not_called()
+        provider._expires_at = 0
+        consume_report(session, provider, "/first/ccx/service/tenant/Payroll/v38.0?arg=1")
+    assert [request.url for request, _ in adapter.requests] == [
+        "https://cached.example/first/ccx/service/tenant/Payroll/v38.0?arg=1&format=json",
+        expected + "/ccx/service/tenant/Payroll/v38.0?arg=1&format=json",
+    ]
+
+
+@pytest.mark.parametrize("replacement", ["https://new.example/second", "https://new.example"])
+def test_advertised_report_prefix_is_replaced_not_stacked(replacement):
+    with mock.patch.object(WorkdayOAuthTokenProvider, "_post_token", side_effect=[
+        token_response(instance_url="https://initial.example/first"),
+        token_response(instance_url=replacement),
+        token_response(),
+    ]):
+        session, provider = session_for(oauth_config(base_url="https://configured.example"))
+        adapter = RecordingAdapter()
+        session.mount("https://", adapter)
+        path = "/first/ccx/service/tenant/Payroll/v38.0?schema=1&version=2"
+        consume_report(session, provider, path)
+        provider._expires_at = 0
+        consume_report(session, provider, path)
+        provider._expires_at = 0
+        consume_report(session, provider, path)
+    assert [request.url for request, _ in adapter.requests] == [
+        "https://initial.example" + path + "&format=json",
+        replacement + "/ccx/service/tenant/Payroll/v38.0?schema=1&version=2&format=json",
+        "https://configured.example/ccx/service/tenant/Payroll/v38.0?schema=1&version=2&format=json",
+    ]
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "10.0.0.1", "169.254.169.254", "[::1]", "[fc00::1]", "[fe80::1]", "[::ffff:127.0.0.1]"])
+def test_private_literal_metadata_and_configuration_are_rejected(host):
+    url = "https://" + host
+    with pytest.raises(ValueError):
+        validate_base_url(url)
+    with mock.patch.object(WorkdayOAuthTokenProvider, "_post_token", return_value=token_response(instance_url=url)):
+        with pytest.raises(WorkdayOAuthError, match="invalid API base URL"):
+            session_for(oauth_config())
+
+
+@pytest.mark.parametrize("address", ["10.0.0.1", "169.254.169.254", "::1", "fc00::1", "fe80::1"])
+def test_api_and_token_transports_reject_dns_private_destination(public_dns, address):
+    public_dns.return_value = [(2, 1, 6, "", (address, 443))]
+    session = WorkdayApiSession()
+    adapter = RecordingAdapter()
+    session.mount("https://", adapter)
+    with pytest.raises(requests.exceptions.InvalidURL):
+        consume(session, None)
+    provider = WorkdayOAuthTokenProvider.from_config(oauth_config(access_token="cached"))
+    provider._http.mount("https://", adapter)
+    with pytest.raises(WorkdayOAuthError, match="Token request failed"):
+        provider.force_refresh()
+    assert adapter.requests == []
+
+
+class RedirectAdapter(RecordingAdapter):
+    def __init__(self, location):
+        super().__init__()
+        self.location = location
+
+    def send(self, request, **kwargs):
+        response = super().send(request, **kwargs)
+        response._content = b'{"access_token": "refreshed", "expires_in": 3600}'
+        if len(self.requests) == 1:
+            response.status_code = 307
+            response.headers["Location"] = self.location
+        return response
+
+
+@pytest.mark.parametrize("location", [
+    "http://public.example/token", "https://127.0.0.1/token",
+    "https://[::1]/token", "https://private.example/token",
+])
+def test_api_and_refresh_redirects_revalidate_before_sending(public_dns, location):
+    public_dns.side_effect = lambda host, *args, **kwargs: [
+        (2, 1, 6, "", ("10.0.0.1" if host == "private.example" else "8.8.8.8", 443))
+    ]
+    session = WorkdayApiSession()
+    api_adapter = RedirectAdapter(location)
+    session.mount("https://", api_adapter)
+    session.mount("http://", api_adapter)
+    with pytest.raises(requests.exceptions.InvalidURL):
+        consume(session, None)
+    assert len(api_adapter.requests) == 1
+    provider = WorkdayOAuthTokenProvider.from_config(oauth_config(access_token="cached"))
+    token_adapter = RedirectAdapter(location)
+    provider._http.mount("https://", token_adapter)
+    provider._http.mount("http://", token_adapter)
+    with pytest.raises(WorkdayOAuthError, match="Token request failed"):
+        provider.force_refresh()
+    assert len(token_adapter.requests) == 1
+
+
+def test_public_https_token_redirect_keeps_standard_tls():
+    provider = WorkdayOAuthTokenProvider.from_config(oauth_config(access_token="cached"))
+    adapter = RedirectAdapter("https://public.example/token")
+    provider._http.mount("https://", adapter)
+    assert provider.force_refresh() == "refreshed"
+    assert [request.url for request, _ in adapter.requests] == [
+        "https://auth.example/ccx/oauth2/tenant/token", "https://public.example/token"
+    ]
+    assert all(options["verify"] is True for _, options in adapter.requests)
+
+
+@pytest.mark.parametrize("token_url", ["http://public.example/token", "https://127.0.0.1/token", "https://[fe80::1]/token"])
+def test_initial_token_exchange_rejects_unsafe_destination(token_url):
+    config = oauth_config()
+    config["token_url"] = token_url
+    provider = WorkdayOAuthTokenProvider.from_config(config)
+    adapter = RecordingAdapter()
+    provider._http.mount("https://", adapter)
+    provider._http.mount("http://", adapter)
+    with pytest.raises(WorkdayOAuthError, match="Token request failed"):
+        provider.get_access_token()
+    assert adapter.requests == []
+
+
+def test_all_dns_answers_are_checked_before_api_send(public_dns):
+    public_dns.return_value.append((2, 1, 6, "", ("10.0.0.1", 443)))
+    session = WorkdayApiSession()
+    adapter = RecordingAdapter()
+    session.mount("https://", adapter)
+    with pytest.raises(requests.exceptions.InvalidURL):
+        consume(session, None)
+    assert adapter.requests == []
+
+
+def test_cached_private_instance_route_is_rejected():
+    with pytest.raises(ValueError):
+        session_for(oauth_config(instance_url="https://169.254.169.254", access_token="cached"))
