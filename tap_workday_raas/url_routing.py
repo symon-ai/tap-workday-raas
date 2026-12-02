@@ -1,9 +1,18 @@
 """Route Workday requests and validate destinations before every transport send."""
 import ipaddress
 import socket
+import sys
 from urllib.parse import urlsplit, urlunsplit
 
 import requests
+
+from requests.adapters import HTTPAdapter
+from requests.utils import resolve_proxies
+from urllib3.connection import HTTPSConnection
+from urllib3.connectionpool import HTTPSConnectionPool
+from urllib3.exceptions import ConnectTimeoutError, NameResolutionError, NewConnectionError
+from urllib3.util import Timeout
+from urllib3.util.connection import allowed_gai_family
 
 
 def _require_public_address(address):
@@ -40,11 +49,76 @@ def validate_base_url(value):
     return value.rstrip("/")
 
 
+class _PublicHTTPSConnection(HTTPSConnection):
+    """Keep urllib3's hostname/TLS handling, but connect to the validated sockaddr."""
+
+    def _new_conn(self):
+        try:
+            addresses = socket.getaddrinfo(
+                self._dns_host, self.port, allowed_gai_family(), socket.SOCK_STREAM
+            )
+            # Reject mixed public/private answers before opening any socket.
+            for _, _, _, _, sockaddr in addresses:
+                _require_public_address(sockaddr[0])
+            if not addresses:
+                raise OSError("getaddrinfo returns an empty list")
+            error = None
+            for family, socktype, proto, _, sockaddr in addresses:
+                sock = None
+                try:
+                    sock = socket.socket(family, socktype, proto)
+                    for option in self.socket_options or ():
+                        sock.setsockopt(*option)
+                    if self.timeout is not Timeout.DEFAULT_TIMEOUT:
+                        sock.settimeout(self.timeout)
+                    if self.source_address:
+                        sock.bind(self.source_address)
+                    # No hostname is passed to a second resolver or connect helper.
+                    sock.connect(sockaddr)
+                except OSError as exc:
+                    error = exc
+                    if sock is not None:
+                        sock.close()
+                else:
+                    sys.audit("http.client.connect", self, self.host, self.port)
+                    return sock
+            raise error
+        except ValueError as exc:
+            raise NewConnectionError(
+                self, "Workday destination must resolve to public HTTPS"
+            ) from exc
+        except socket.gaierror as exc:
+            raise NameResolutionError(self.host, self, exc) from exc
+        except socket.timeout as exc:
+            raise ConnectTimeoutError(
+                self, f"Connection to {self.host} timed out. (connect timeout={self.timeout})"
+            ) from exc
+        except OSError as exc:
+            raise NewConnectionError(self, f"Failed to establish a new connection: {exc}") from exc
+
+
+class _PublicHTTPSConnectionPool(HTTPSConnectionPool):
+    ConnectionCls = _PublicHTTPSConnection
+
+
+class _PublicHTTPSAdapter(HTTPAdapter):
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+        # PoolManager's default mapping is shared; only customize this adapter.
+        self.poolmanager.pool_classes_by_scheme = dict(self.poolmanager.pool_classes_by_scheme)
+        self.poolmanager.pool_classes_by_scheme["https"] = _PublicHTTPSConnectionPool
+
+
 class PublicHttpsSession(requests.Session):
-    """Validate each send; DNS is checked here, not pinned to the Requests socket."""
+    """Validate sends and pin every new socket to its own checked DNS answer."""
+
+    def __init__(self):
+        super().__init__()
+        self.mount("https://", _PublicHTTPSAdapter())
 
     def send(self, request, **kwargs):
         try:
+            # Early validation also protects redirects before an adapter is selected.
             destination = _https_destination(request.url)
             addresses = socket.getaddrinfo(
                 destination.hostname, destination.port or 443, type=socket.SOCK_STREAM
@@ -55,6 +129,12 @@ class PublicHttpsSession(requests.Session):
                 _require_public_address(sockaddr[0])
         except (ValueError, OSError) as exc:
             raise requests.exceptions.InvalidURL("Workday destination must resolve to public HTTPS") from exc
+        proxies = kwargs.get("proxies")
+        if "proxies" not in kwargs:
+            proxies = resolve_proxies(request, self.proxies, self.trust_env)
+        # A proxy resolves/connects remotely, outside this socket validation boundary.
+        if any(value for key, value in (proxies or {}).items() if key != "no_proxy"):
+            raise requests.exceptions.ProxyError("Workday public HTTPS sessions do not support proxies")
         return super().send(request, **kwargs)
 
 
