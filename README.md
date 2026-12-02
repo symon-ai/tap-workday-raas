@@ -59,6 +59,8 @@ poetry run tap-workday-raas <options>
 
 Use an **API Client for Integrations** from Workday. Typical keys: `auth_type`: `"oauth"`, `client_id`, `client_secret`, `token_url` (`https://{your-host}/ccx/oauth2/{tenant}/token`), `oauth_grant_type` (`client_credentials` or `refresh_token`), optional `oauth_scope`, optional `refresh_token` for the refresh grant.
 
+Optional `base_url` routes report and XSD requests to an absolute HTTPS base (including an optional path prefix), preserving the complete report path and query. Without it, report URLs are unchanged. OAuth still requires an explicit `token_url` for exchange; it is not derived from `base_url`. A successful exchange's `instance_url`, or otherwise `service_url`, overrides the configured API base until the next exchange. If that response has neither field, requests use `base_url` or the original report URL. TLS certificate verification remains enabled by default.
+
 **Grant type must match the Workday client.** If the client uses **Authorization Code** (you have a **refresh token**), set **`oauth_grant_type` to `refresh_token`** and supply **`refresh_token`**. Do **not** pair `client_credentials` with a refresh token in config—Workday often returns HTTP 400. Use **`client_credentials`** only for clients registered for that grant with **no** `refresh_token` in config.
 
 **HTTP 401 `invalid_client`:** Wrong secret or wrong **client id** string for the token endpoint. Workday may expect the ID as shown (Base64) or the **decoded UUID**; with **`oauth_client_id_format`**: `auto` (default), the tap uses the resolved UUID first on **refresh_token** and retries with the raw value if Workday returns `invalid_client`. Use **`raw`** or **`uuid`** to force one encoding.
