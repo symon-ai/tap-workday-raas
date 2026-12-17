@@ -14,7 +14,6 @@ from tap_workday_raas.oauth_middleware import (
     workday_oauth_error_details,
 )
 
-_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 _REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
 _MAX_REDIRECTS = 5
 
@@ -22,15 +21,7 @@ _MAX_REDIRECTS = 5
 def _is_disallowed_ip(addr):
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped
-    return (
-        addr.is_private
-        or addr.is_loopback
-        or addr.is_link_local
-        or addr.is_multicast
-        or addr.is_reserved
-        or addr.is_unspecified
-        or (isinstance(addr, ipaddress.IPv4Address) and addr in _CGNAT_NETWORK)
-    )
+    return not addr.is_global or addr.is_multicast
 
 
 def validate_outbound_url(target_url):
@@ -72,12 +63,10 @@ def _safe_get(session, url, **kwargs):
     current_url = validate_outbound_url(url)
     for _ in range(_MAX_REDIRECTS + 1):
         resp = session.get(current_url, allow_redirects=False, **kwargs)
-        status = getattr(resp, "status_code", None)
-        headers = getattr(resp, "headers", None) or {}
-        if status in _REDIRECT_STATUS_CODES and headers.get("Location"):
-            if hasattr(resp, "close"):
-                resp.close()
-            current_url = validate_outbound_url(urljoin(current_url, headers["Location"]))
+        location = resp.headers.get("Location")
+        if resp.status_code in _REDIRECT_STATUS_CODES and location:
+            resp.close()
+            current_url = validate_outbound_url(urljoin(current_url, location))
             continue
         return resp
     raise ValueError("Too many redirects while fetching Workday RaaS report.")
