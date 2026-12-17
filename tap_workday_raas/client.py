@@ -48,8 +48,8 @@ def validate_outbound_url(target_url):
 
     try:
         infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
-    except socket.gaierror:
-        return target_url
+    except socket.gaierror as exc:
+        raise ValueError("Outbound Workday RaaS URL hostname could not be resolved.") from exc
 
     for info in infos:
         resolved_ip = ipaddress.ip_address(info[4][0].split("%")[0])
@@ -58,15 +58,34 @@ def validate_outbound_url(target_url):
     return target_url
 
 
+def _url_origin(target_url):
+    parsed = urlparse(target_url)
+    return (parsed.scheme.lower(), (parsed.hostname or "").lower(), parsed.port or 443)
+
+
 def _safe_get(session, url, **kwargs):
     """Perform a GET with SSRF validation on the initial URL and every redirect hop."""
     current_url = validate_outbound_url(url)
+    initial_origin = _url_origin(current_url)
+    request_kwargs = dict(kwargs)
+    active_session = session
     for _ in range(_MAX_REDIRECTS + 1):
-        resp = session.get(current_url, allow_redirects=False, **kwargs)
+        resp = active_session.get(current_url, allow_redirects=False, **request_kwargs)
         location = resp.headers.get("Location")
         if resp.status_code in _REDIRECT_STATUS_CODES and location:
             resp.close()
-            current_url = validate_outbound_url(urljoin(current_url, location))
+            next_url = validate_outbound_url(urljoin(current_url, location))
+            if _url_origin(next_url) != initial_origin:
+                # Drop session auth and Authorization headers on cross-origin redirects.
+                active_session = requests
+                req_headers = {
+                    k: v
+                    for k, v in (request_kwargs.get("headers") or {}).items()
+                    if k.lower() != "authorization"
+                }
+                request_kwargs["headers"] = req_headers
+                request_kwargs.pop("auth", None)
+            current_url = next_url
             continue
         return resp
     raise ValueError("Too many redirects while fetching Workday RaaS report.")
