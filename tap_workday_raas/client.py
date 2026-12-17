@@ -1,5 +1,7 @@
+import ipaddress
 import re
-from urllib.parse import urlparse
+import socket
+from urllib.parse import urljoin, urlparse
 
 import requests
 import ijson.backends.yajl2_c as ijson
@@ -11,6 +13,82 @@ from tap_workday_raas.oauth_middleware import (
     raas_config_uses_oauth,
     workday_oauth_error_details,
 )
+
+_REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
+_MAX_REDIRECTS = 5
+
+
+def _is_disallowed_ip(addr):
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return not addr.is_global or addr.is_multicast
+
+
+def validate_outbound_url(target_url):
+    """Validate that an outbound Workday RaaS URL uses https and does not target private/internal hosts."""
+    parsed = urlparse((target_url or "").strip())
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError("Outbound Workday RaaS URL must be a valid https URL.")
+    if parsed.username or parsed.password:
+        raise ValueError("Outbound Workday RaaS URL must not include embedded credentials.")
+
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if host == "localhost" or host.endswith(".localhost"):
+        raise ValueError("Outbound Workday RaaS URL cannot target localhost.")
+
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+
+    if ip is not None:
+        if _is_disallowed_ip(ip):
+            raise ValueError("Outbound Workday RaaS URL cannot target a private or link-local IP.")
+        return target_url
+
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError("Outbound Workday RaaS URL hostname could not be resolved.") from exc
+
+    for info in infos:
+        resolved_ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        if _is_disallowed_ip(resolved_ip):
+            raise ValueError("Outbound Workday RaaS URL resolves to a private or link-local IP.")
+    return target_url
+
+
+def _url_origin(target_url):
+    parsed = urlparse(target_url)
+    return (parsed.scheme.lower(), (parsed.hostname or "").lower(), parsed.port or 443)
+
+
+def _safe_get(session, url, **kwargs):
+    """Perform a GET with SSRF validation on the initial URL and every redirect hop."""
+    current_url = validate_outbound_url(url)
+    initial_origin = _url_origin(current_url)
+    request_kwargs = dict(kwargs)
+    active_session = session
+    for _ in range(_MAX_REDIRECTS + 1):
+        resp = active_session.get(current_url, allow_redirects=False, **request_kwargs)
+        location = resp.headers.get("Location")
+        if resp.status_code in _REDIRECT_STATUS_CODES and location:
+            resp.close()
+            next_url = validate_outbound_url(urljoin(current_url, location))
+            if _url_origin(next_url) != initial_origin:
+                # Drop session auth and Authorization headers on cross-origin redirects.
+                active_session = requests
+                req_headers = {
+                    k: v
+                    for k, v in (request_kwargs.get("headers") or {}).items()
+                    if k.lower() != "authorization"
+                }
+                request_kwargs["headers"] = req_headers
+                request_kwargs.pop("auth", None)
+            current_url = next_url
+            continue
+        return resp
+    raise ValueError("Too many redirects while fetching Workday RaaS report.")
 
 
 # Native Workday REST bases look like .../ccx/api/v1/{tenant} (version may vary).
@@ -159,16 +237,18 @@ def stream_report(report_url, config):
         raise _wrap_oauth_error(e)
 
     try:
-        with session.get(corrected_url, stream=True) as resp:
+        with _safe_get(session, corrected_url, stream=True) as resp:
             if resp.status_code == 401 and oauth_provider is not None:
                 oauth_provider.force_refresh()
                 resp.close()
-                with session.get(corrected_url, stream=True) as resp2:
+                with _safe_get(session, corrected_url, stream=True) as resp2:
                     _raise_for_status_with_body(resp2)
                     yield from _iter_report_json(resp2)
             else:
                 _raise_for_status_with_body(resp)
                 yield from _iter_report_json(resp)
+    except ValueError as e:
+        raise SymonException(str(e), "workday.InvalidConfig")
     except WorkdayOAuthError as e:
         raise _wrap_oauth_error(e)
     except requests.exceptions.HTTPError as e:
@@ -184,9 +264,9 @@ def stream_report(report_url, config):
                 "The username or password provided is incorrect. Please check and try again",
                 "workday.InvalidUsernameOrPassword",
             )
-        if e.response is not None and e.response.text:
+        if e.response is not None:
             raise SymonException(
-                "Import failed with the following WorkdayRaaS error: {}".format(e.response.text),
+                "Import failed with WorkdayRaaS HTTP status {}.".format(e.response.status_code),
                 "workday.WorkdayApiError",
             )
         raise
@@ -261,7 +341,7 @@ def download_xsd(report_url, config, session=None, oauth_provider=None):
             raise _wrap_oauth_error(e)
 
     def _fetch():
-        return session.get(xsds_url)
+        return _safe_get(session, xsds_url)
 
     try:
         response = _fetch()
@@ -269,15 +349,17 @@ def download_xsd(report_url, config, session=None, oauth_provider=None):
             oauth_provider.force_refresh()
             response = _fetch()
         response.raise_for_status()
+    except ValueError as e:
+        raise SymonException(str(e), "workday.InvalidConfig")
     except WorkdayOAuthError as e:
         raise _wrap_oauth_error(e)
     except requests.exceptions.HTTPError as e:
         if '500 Server Error: Internal Server Error for url' in str(e):
             raise SymonException("Sorry, we couldn't access your report. Verify your report URL and name, and ensure your Workday account permissions and security settings allow access. If the issue persists, contact your Workday administrator.",
                                  'workdayRaaS.WorkdayRaaSInvalidReportURL')
-        if e.response is not None and e.response.text:
+        if e.response is not None:
             raise SymonException(
-                "Import failed with the following WorkdayRaaS error: {}".format(e.response.text),
+                "Import failed with WorkdayRaaS HTTP status {}.".format(e.response.status_code),
                 "workday.WorkdayApiError",
             )
         raise
